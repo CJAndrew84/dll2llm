@@ -423,16 +423,17 @@ namespace DllToLLMDoc
                 string slug = Path.GetFileNameWithoutExtension(NamespaceToFilename(nsGroup.Key, commonPrefix));
                 if (slug.Length > 70) slug = slug.Substring(0, 70);
                 string header = $"# {nsGroup.Key}\n\nNAMESPACE: {nsGroup.Key}\n\n";
-                int capacity = _maxFileBytes - Bytes(header);
+                const string continuationMarker = "<!-- dll2llm-continuation -->\n";
+                int capacity = _maxFileBytes - Bytes(header) - Bytes(continuationMarker);
                 if (capacity < 4) throw new InvalidOperationException("Namespace heading exceeds page capacity.");
                 var body = new StringBuilder();
                 var pageTypes = new List<Type>();
                 int bodyBytes = 0;
-                void Flush()
+                void Flush(bool continuation = false)
                 {
                     if (pageTypes.Count == 0) return;
                     string filename = $"topic-{++sequence:D6}-{slug}.md";
-                    WriteChecked(outputDir, filename, header + body.ToString());
+                    WriteChecked(outputDir, filename, header + (continuation ? continuationMarker : "") + body.ToString());
                     pages.Add((nsGroup.Key, filename, new List<Type>(pageTypes)));
                     body.Clear();
                     pageTypes.Clear();
@@ -454,11 +455,13 @@ namespace DllToLLMDoc
                     {
                         Flush();
                         // A large type may have several pages, each indexed under the same type.
+                        bool continuation = false;
                         foreach (var part in SplitUtf8(documentation, capacity))
                         {
                             body.Append(part);
                             pageTypes.Add(type);
-                            Flush();
+                            Flush(continuation);
+                            continuation = true;
                         }
                         continue;
                     }
