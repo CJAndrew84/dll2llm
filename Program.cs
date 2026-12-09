@@ -146,8 +146,13 @@ namespace DllToLLMDoc
     {
         static XmlDocumentation _xmlDoc = new XmlDocumentation();
 
-        // Maximum types per split topic file before alphabetical sub-splitting kicks in.
         const int MaxTypesPerFile = 50;
+        const int DefaultMaxFileBytes = 256 * 1024;
+        const int MinFileBytes = 16 * 1024;
+        const int MaxFileBytes = 1024 * 1024;
+        static int _maxFileBytes = DefaultMaxFileBytes;
+        static readonly Encoding OutputEncoding = new UTF8Encoding(false);
+        const string GitAttributes = "*.md text diff merge=text -filter\n";
 
         static void Main(string[] args)
         {
@@ -165,6 +170,16 @@ namespace DllToLLMDoc
                         break;
                     case "--output":
                         if (i + 1 < args.Length) outputPath = args[++i].Trim('"');
+                        break;
+                    case "--max-file-kib":
+                        if (i + 1 >= args.Length || !int.TryParse(args[++i], out var kib)
+                            || kib < MinFileBytes / 1024 || kib > MaxFileBytes / 1024)
+                        {
+                            Console.Error.WriteLine("--max-file-kib must be an integer from 16 to 1024.");
+                            Environment.ExitCode = 1;
+                            return;
+                        }
+                        _maxFileBytes = kib * 1024;
                         break;
                     case "--xml":
                         if (i + 1 < args.Length) extraXmlPath = args[++i].Trim('"');
@@ -214,6 +229,7 @@ namespace DllToLLMDoc
             {
                 Console.WriteLine($"Error: {ex.Message}");
                 Console.WriteLine(ex.StackTrace);
+                Environment.ExitCode = 1;
             }
         }
 
@@ -357,93 +373,120 @@ namespace DllToLLMDoc
 
         // ── Skill generation ──────────────────────────────────────────────────
 
+        // Byte counts are for the actual BOM-free UTF-8 files, not UTF-16 characters.
+        static int Bytes(string value) => OutputEncoding.GetByteCount(value);
+
+        static void WriteChecked(string directory, string filename, string content)
+        {
+            if (Bytes(content) > _maxFileBytes)
+                throw new InvalidOperationException($"Generated file exceeds byte limit: {filename}");
+            File.WriteAllText(Path.Combine(directory, filename), content, OutputEncoding);
+        }
+
+        // Prefer complete lines; a single oversized XML documentation line is split
+        // on Unicode scalar boundaries. Concatenating the parts restores the original.
+        static IEnumerable<string> SplitUtf8(string text, int budget)
+        {
+            if (budget < 4) throw new InvalidOperationException("Insufficient page capacity.");
+            int offset = 0;
+            while (offset < text.Length)
+            {
+                int pos = offset, bytes = 0, lastNewline = -1;
+                while (pos < text.Length)
+                {
+                    if (!Rune.TryGetRuneAt(text, pos, out var rune))
+                        throw new InvalidOperationException("Invalid UTF-16 in generated documentation.");
+                    if (bytes + rune.Utf8SequenceLength > budget) break;
+                    bytes += rune.Utf8SequenceLength;
+                    pos += rune.Utf16SequenceLength;
+                    if (rune.Value == '\n') lastNewline = pos;
+                }
+                if (pos < text.Length && lastNewline > offset) pos = lastNewline;
+                yield return text.Substring(offset, pos - offset);
+                offset = pos;
+            }
+        }
+
         static void GenerateSplitSkill(List<string> dllPaths, string outputDir)
         {
             Directory.CreateDirectory(outputDir);
             var types = LoadTypes(dllPaths);
             var assemblyNames = dllPaths.Select(p => Path.GetFileNameWithoutExtension(p)).ToList();
-            string skillName = assemblyNames[0].ToLower().Replace(' ', '-');
-
-            var byNamespace = types
-                .GroupBy(t => t.Namespace ?? "(Global)")
-                .OrderBy(g => g.Key)
-                .ToList();
-
+            string skillName = assemblyNames[0].ToLowerInvariant().Replace(' ', '-');
+            var byNamespace = types.GroupBy(t => t.Namespace ?? "(Global)")
+                .OrderBy(g => g.Key, StringComparer.Ordinal).ToList();
             string commonPrefix = FindCommonPrefix(byNamespace.Select(g => g.Key));
-
-            // Build topic buckets — split large namespaces alphabetically
-            var buckets = new List<(string Label, string Filename, List<Type> Types)>();
+            var pages = new List<(string Label, string Filename, List<Type> Types)>();
+            int sequence = 0;
             foreach (var nsGroup in byNamespace)
             {
-                var ordered = nsGroup.OrderBy(t => t.Name).ToList();
-                if (ordered.Count <= MaxTypesPerFile)
+                string slug = Path.GetFileNameWithoutExtension(NamespaceToFilename(nsGroup.Key, commonPrefix));
+                if (slug.Length > 70) slug = slug.Substring(0, 70);
+                string header = $"# {nsGroup.Key}\n\nNAMESPACE: {nsGroup.Key}\n\n";
+                int capacity = _maxFileBytes - Bytes(header);
+                if (capacity < 4) throw new InvalidOperationException("Namespace heading exceeds page capacity.");
+                var body = new StringBuilder();
+                var pageTypes = new List<Type>();
+                int bodyBytes = 0;
+                void Flush()
                 {
-                    buckets.Add((nsGroup.Key, NamespaceToFilename(nsGroup.Key, commonPrefix), ordered));
+                    if (pageTypes.Count == 0) return;
+                    string filename = $"topic-{++sequence:D6}-{slug}.md";
+                    WriteChecked(outputDir, filename, header + body.ToString());
+                    pages.Add((nsGroup.Key, filename, new List<Type>(pageTypes)));
+                    body.Clear();
+                    pageTypes.Clear();
+                    bodyBytes = 0;
                 }
-                else
+
+                foreach (var type in nsGroup.OrderBy(t => t.Name, StringComparer.Ordinal)
+                    .ThenBy(t => t.Assembly.FullName, StringComparer.Ordinal))
                 {
-                    var baseFilename = NamespaceToFilename(nsGroup.Key, commonPrefix);
-                    var chunk = new List<Type>();
-                    char chunkStart = '\0', chunkEnd = '\0';
-
-                    foreach (var ag in ordered.GroupBy(t => char.ToUpper(t.Name[0])).OrderBy(g => g.Key))
-                    {
-                        if (chunkStart == '\0') chunkStart = ag.Key;
-                        chunk.AddRange(ag);
-                        chunkEnd = ag.Key;
-
-                        if (chunk.Count >= MaxTypesPerFile)
-                        {
-                            var suffix = chunkStart == chunkEnd
-                                ? chunkStart.ToString().ToLower()
-                                : $"{char.ToLower(chunkStart)}-{char.ToLower(chunkEnd)}";
-                            var filename = baseFilename.Replace(".md", $"-{suffix}.md");
-                            buckets.Add(($"{nsGroup.Key} [{suffix.ToUpper()}]", filename, new List<Type>(chunk)));
-                            chunk.Clear();
-                            chunkStart = '\0';
-                        }
-                    }
-                    if (chunk.Count > 0)
-                    {
-                        var suffix = chunkStart == chunkEnd
-                            ? chunkStart.ToString().ToLower()
-                            : $"{char.ToLower(chunkStart)}-{char.ToLower(chunkEnd)}";
-                        var filename = baseFilename.Replace(".md", $"-{suffix}.md");
-                        buckets.Add(($"{nsGroup.Key} [{suffix.ToUpper()}]", filename, new List<Type>(chunk)));
-                    }
-                }
-            }
-
-            Console.WriteLine();
-            foreach (var (label, filename, bucketTypes) in buckets)
-            {
-                var sb = new StringBuilder();
-                var nsDisplay = label.Split('[')[0].Trim();
-                sb.AppendLine($"# {nsDisplay}");
-                sb.AppendLine();
-                sb.AppendLine($"NAMESPACE: {nsDisplay}");
-                sb.AppendLine(new string('-', 80));
-                sb.AppendLine();
-                foreach (var type in bucketTypes.OrderBy(t => t.Name))
-                {
-                    try { DocumentType(type, sb); }
+                    var block = new StringBuilder();
+                    try { DocumentType(type, block); }
                     catch (Exception ex)
                     {
-                        sb.AppendLine($"[ERROR DOCUMENTING TYPE] {type.Name}: {ex.Message}");
-                        sb.AppendLine();
+                        block.AppendLine($"[ERROR DOCUMENTING TYPE] {type.Name}: {ex.Message}");
                     }
+                    string documentation = block.ToString().Replace("\r\n", "\n");
+                    int size = Bytes(documentation);
+                    if (size > capacity)
+                    {
+                        Flush();
+                        // A large type may have several pages, each indexed under the same type.
+                        foreach (var part in SplitUtf8(documentation, capacity))
+                        {
+                            body.Append(part);
+                            pageTypes.Add(type);
+                            Flush();
+                        }
+                        continue;
+                    }
+                    if (pageTypes.Count >= MaxTypesPerFile || bodyBytes + size > capacity) Flush();
+                    body.Append(documentation);
+                    bodyBytes += size;
+                    pageTypes.Add(type);
                 }
-                File.WriteAllText(Path.Combine(outputDir, filename), sb.ToString(), Encoding.UTF8);
-                Console.WriteLine($"  Written: {filename} ({bucketTypes.Count} types)");
+                Flush();
             }
 
-            WriteIndexFile(outputDir, types, buckets);
-            WriteSkillFile(outputDir, skillName, assemblyNames, buckets);
+            WriteIndexFile(outputDir, pages);
+            WriteSkillFile(outputDir, skillName, assemblyNames);
+            string attributes = Path.Combine(outputDir, ".gitattributes");
+            if (!File.Exists(attributes))
+                WriteChecked(outputDir, ".gitattributes", GitAttributes);
+            else if (File.ReadAllText(attributes) != GitAttributes)
+                Console.WriteLine("Warning: Existing .gitattributes retained; verify generated Markdown is not LFS-filtered.");
 
-            Console.WriteLine();
+            // Existing files are not deleted: use a fresh output directory when regenerating.
+            // Do not report success if leftover Markdown violates the advertised bound.
+            foreach (var file in Directory.EnumerateFiles(outputDir, "*.md", SearchOption.AllDirectories))
+            {
+                if (new FileInfo(file).Length > _maxFileBytes)
+                    throw new InvalidOperationException($"Oversized existing file: {file}. Regenerate into a fresh directory.");
+            }
             Console.WriteLine($"Skill generated: {outputDir}");
-            Console.WriteLine($"  {buckets.Count} topic files, {types.Count} total public types");
-            Console.WriteLine();
+            Console.WriteLine($"  {pages.Count} topic files, {types.Count} total public types; maximum {_maxFileBytes} UTF-8 bytes per generated file.");
             Console.WriteLine("To install this Agent Skill, copy the folder to your tool's skills directory,");
             Console.WriteLine("or re-run this command with --install <path> to do it automatically.");
         }
@@ -470,72 +513,74 @@ namespace DllToLLMDoc
 
         static void WriteIndexFile(
             string outputDir,
-            List<Type> types,
-            List<(string Label, string Filename, List<Type> Types)> buckets)
+            List<(string Label, string Filename, List<Type> Types)> pages)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("# API Index");
-            sb.AppendLine();
-            sb.AppendLine("## Topic Files");
-            sb.AppendLine();
-            sb.AppendLine("| File | Namespace | Types |");
-            sb.AppendLine("|------|-----------|-------|");
-            foreach (var (label, filename, bucketTypes) in buckets)
-                sb.AppendLine($"| [{filename}]({filename}) | {label} | {bucketTypes.Count} |");
-            sb.AppendLine();
-            sb.AppendLine("## Type Lookup");
-            sb.AppendLine();
-            sb.AppendLine("| Type | Kind | File |");
-            sb.AppendLine("|------|------|------|");
-            foreach (var (_, filename, bucketTypes) in buckets)
+            const string header = "# API Index\n\nEach row links to a topic page. Repeated types continue on additional pages.\n\n| Type (fully qualified) | Kind | Topic |\n|---|---|---|\n";
+            // Reserve space for page navigation, including when the index itself grows large.
+            int capacity = _maxFileBytes - Bytes(header) - 512;
+            var indexPages = new List<string>();
+            var body = new StringBuilder();
+            int bodyBytes = 0;
+            foreach (var (_, filename, pageTypes) in pages)
             {
-                foreach (var type in bucketTypes.OrderBy(t => t.Name))
+                foreach (var type in pageTypes)
                 {
-                    var kind = type.IsInterface ? "Interface" :
-                               type.IsEnum ? "Enum" :
-                               type.IsValueType ? "Struct" :
-                               type.IsAbstract ? "Abstract" : "Class";
-                    sb.AppendLine($"| {type.Name} | {kind} | [{filename}]({filename}) |");
+                    var kind = type.IsInterface ? "Interface" : type.IsEnum ? "Enum" :
+                        type.IsValueType ? "Struct" : type.IsAbstract ? "Abstract" : "Class";
+                    var name = (type.FullName ?? type.Name).Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
+                    string row = $"| {name} | {kind} | [{filename}]({filename}) |\n";
+                    int size = Bytes(row);
+                    if (size > capacity)
+                    {
+                        // Preserve the exact name in the topic; keep the index row navigable.
+                        row = $"| (Long type name; see topic) | {kind} | [{filename}]({filename}) |\n";
+                        size = Bytes(row);
+                    }
+                    if (bodyBytes + size > capacity)
+                    {
+                        indexPages.Add(body.ToString());
+                        body.Clear();
+                        bodyBytes = 0;
+                    }
+                    body.Append(row);
+                    bodyBytes += size;
                 }
             }
-            File.WriteAllText(Path.Combine(outputDir, "INDEX.md"), sb.ToString(), Encoding.UTF8);
-            Console.WriteLine($"  Written: INDEX.md ({types.Count} types indexed)");
+            indexPages.Add(body.ToString());
+            string IndexName(int i) => i == 0 ? "INDEX.md" : $"INDEX-{i + 1:D6}.md";
+            for (int i = 0; i < indexPages.Count; i++)
+            {
+                var navigation = new StringBuilder($"\nPage {i + 1} of {indexPages.Count}. ");
+                if (i > 0) navigation.Append($"[Previous]({IndexName(i - 1)}) ");
+                if (i + 1 < indexPages.Count) navigation.Append($"[Next]({IndexName(i + 1)}) ");
+                navigation.Append("\n");
+                WriteChecked(outputDir, IndexName(i), header + indexPages[i] + navigation.ToString());
+            }
+            Console.WriteLine($"  Written: {indexPages.Count} index page(s)");
         }
 
-        static void WriteSkillFile(
-            string outputDir,
-            string skillName,
-            List<string> assemblyNames,
-            List<(string Label, string Filename, List<Type> Types)> buckets)
+        static void WriteSkillFile(string outputDir, string skillName, List<string> assemblyNames)
         {
-            var displayName = string.Join(" + ", assemblyNames);
             var firstAssembly = assemblyNames[0];
             var sb = new StringBuilder();
-
             sb.AppendLine("---");
             sb.AppendLine($"name: {skillName}");
-            sb.AppendLine($"description: >-");
-            sb.AppendLine($"  {displayName} API reference for writing plugins, add-ins, and automation code.");
-            sb.AppendLine($"  Provides classes, methods, properties, events, and enums.");
-            sb.AppendLine($"  Use when writing {firstAssembly} code, implementing {firstAssembly} workflows,");
-            sb.AppendLine($"  or asking about {displayName} API types, methods, or namespaces.");
+            sb.AppendLine("description: >-");
+            sb.AppendLine($"  {firstAssembly} API reference for writing plugins, add-ins and automation.");
+            sb.AppendLine("  Provides classes, methods, properties, events, and enums.");
             sb.AppendLine("---");
             sb.AppendLine();
-            sb.AppendLine($"# {displayName} API");
+            sb.AppendLine($"# {firstAssembly} API");
             sb.AppendLine();
             sb.AppendLine("## How to use this skill");
             sb.AppendLine();
             sb.AppendLine("1. Read [INDEX.md](INDEX.md) to find the type or namespace you need.");
-            sb.AppendLine("2. Open the relevant topic file listed in the index.");
-            sb.AppendLine("3. Each topic file covers one namespace group with full type documentation.");
+            sb.AppendLine("2. Follow Next links for additional index pages.");
+            sb.AppendLine("3. Open every topic link for the requested type; repeated entries are continuations.");
+            sb.AppendLine("4. Topic pages contain extracted metadata, not proof of runtime support.");
             sb.AppendLine();
-            sb.AppendLine("## Topic files");
-            sb.AppendLine();
-            foreach (var (label, filename, bucketTypes) in buckets)
-                sb.AppendLine($"- [{filename}]({filename}) — {label} ({bucketTypes.Count} types)");
-
-            File.WriteAllText(Path.Combine(outputDir, "SKILL.md"), sb.ToString(), Encoding.UTF8);
-            Console.WriteLine($"  Written: SKILL.md");
+            sb.AppendLine($"Assemblies processed: {assemblyNames.Count}.");
+            WriteChecked(outputDir, "SKILL.md", sb.ToString().Replace("\r\n", "\n"));
         }
 
         // ── Namespace helpers ─────────────────────────────────────────────────
