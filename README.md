@@ -21,6 +21,8 @@ dotnet run --project dll2llm.csproj -c Release -- analyze `
 
 `--catalog-output` is optional. It imports the analysis's managed/native JSON into a symbol-level catalogue. For direct CLR inspection instead, run `catalog --mode managed --source <install> --output <separate-folder>`. Oversized generated files are divided into 64 MiB byte-range parts with a SHA-256 manifest after composition. Use `restore-shards` to reconstruct the original file for local parsing. These byte-range parts are not standalone JSON documents. Check `analysis-report.json` for failed stages. Git LFS and proprietary redistribution permissions still apply.
 
+The managed-skill generator accepts `--max-file-kib <16-1024>` to bound topic and index Markdown files. Large namespace topics are split at type boundaries; oversized per-skill indexes are linked from `INDEX.md` in bounded table pages.
+
 See [catalogue usage](docs/catalogue.md) and [P0 progress](docs/implementation-progress.md).
 
 ## Quick start
